@@ -1,0 +1,119 @@
+name: seal-build
+
+# Upstream spring-data-keyvalue 2.7.x has no GitHub Actions build/test CI; it
+# builds on Jenkins (Jenkinsfile: "test: baseline (main)" on eclipse-temurin 8,
+# plus "test: baseline (next)" on JDK 11 and "test: baseline (LTS)" on JDK 17,
+# each running `./mvnw -s settings.xml clean dependency:list test -Dsort -U -B`).
+# This workflow mirrors those three stages on GitHub runners. The JDK 8 leg
+# (the release JDK, Build-Jdk-Spec 1.8) runs `verify` so the jar is packaged
+# after the test phase and uploads it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ["8", "11", "17"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Install Maven 3.9.5
+        run: |
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/3.9.5/binaries/apache-maven-3.9.5-bin.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.9.5/bin" >> "$GITHUB_PATH"
+
+      - name: Maven settings (route retired repo.spring.io repositories to Maven Central)
+        run: |
+          cat > "$RUNNER_TEMP/settings.xml" <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>central-mirror</id>
+                <mirrorOf>*</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Build and test
+        env:
+          MAVEN_OPTS: "-Duser.name=jenkins"
+        run: |
+          mvn -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -s "$RUNNER_TEMP/settings.xml" -B -e --no-transfer-progress clean verify -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false
+          else
+            mvn -s "$RUNNER_TEMP/settings.xml" -B -e --no-transfer-progress clean dependency:list verify -Dsort
+          fi
+
+      - name: List skipped tests with reasons
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(target/surefire-reports/TEST-*.xml)
+          if [ ${#files[@]} -eq 0 ]; then echo "no surefire reports"; exit 0; fi
+          python3 - "${files[@]}" <<'EOF'
+          import os, re, sys, xml.etree.ElementTree as ET
+
+          def assumption(classname, name):
+              # Assumption failures may carry no message in the surefire XML;
+              # print the assumption guard from the test source as the reason.
+              path = os.path.join("src/test/java", classname.split("$")[0].replace(".", "/") + ".java")
+              method = re.sub(r"[\[{(].*$", "", name)
+              if not os.path.exists(path):
+                  return None
+              lines = open(path, encoding="utf-8").read().splitlines()
+              for i, line in enumerate(lines):
+                  if re.search(r"\bvoid\s+" + re.escape(method) + r"\s*\(", line):
+                      for body in lines[i + 1:i + 40]:
+                          if "@Test" in body:
+                              break
+                          if "assume" in body:
+                              return body.strip()
+              return None
+
+          total = run = fail = err = skip = 0
+          for f in sys.argv[1:]:
+              root = ET.parse(f).getroot()
+              for tc in root.iter("testcase"):
+                  total += 1
+                  s = tc.find("skipped")
+                  if s is not None:
+                      skip += 1
+                      msg = " ".join((s.get("message") or (s.text or "")).split())
+                      guard = assumption(tc.get("classname"), tc.get("name"))
+                      if guard:
+                          msg = f"{msg} | assumption guard in source: {guard}" if msg else f"JUnit assumption not met: {guard}"
+                      print(f"SKIPPED: {tc.get('classname')}.{tc.get('name')} -- {msg or 'no message'}")
+                  elif tc.find("failure") is not None:
+                      fail += 1
+                  elif tc.find("error") is not None:
+                      err += 1
+          print(f"Surefire summary (JDK ${{ matrix.java }}): {total} testcases, {total - skip - fail - err} passed, {fail} failures, {err} errors, {skip} skipped")
+          EOF
+
+      - name: Upload artifact
+        if: matrix.java == '8'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-keyvalue-jar
+          path: target/spring-data-keyvalue-2.7.0.jar
+          if-no-files-found: error
